@@ -10,6 +10,9 @@ export const ACCOUNTS = {
 
 /** Fresh demo data and a clean session for every test. */
 export async function fresh(page: Page, path = "/") {
+  // Turns off fades and colour transitions (the app honours this setting), so axe never
+  // measures contrast halfway through an animation.
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("./");
   await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
   await page.goto(`./#${path}`);
