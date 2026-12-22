@@ -9,6 +9,7 @@ export default defineConfig({
     globals: true,
     environment: "node",
     setupFiles: ["./src/web/test-setup.ts"],
+    include: ["src/**/*.test.{ts,tsx}", "server/**/*.test.ts"],
     coverage: { include: ["src/domain/**", "server/**", "src/data/**"], exclude: ["**/*.test.ts", "server/main.ts"] },
   },
 });

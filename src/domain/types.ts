@@ -10,6 +10,8 @@ export interface Service {
   priceCents: number;
   /** Practitioners who can perform this service. */
   practitionerIds: string[];
+  /** Inactive services stay on old invoices but cannot be booked. */
+  active?: boolean;
 }
 
 export interface WorkingBlock {
@@ -24,6 +26,8 @@ export interface Practitioner {
   name: string;
   title: string;
   hours: WorkingBlock[];
+  /** Inactive practitioners keep their history but cannot be booked. */
+  active?: boolean;
 }
 
 export interface Clinic {
@@ -57,6 +61,8 @@ export interface Appointment {
   createdAt: string;
   /** Secret given to the patient so they can cancel their own booking. */
   cancelCode: string;
+  /** Patient record this appointment belongs to (v2). */
+  patientId?: string;
 }
 
 export interface Slot {
@@ -81,13 +87,93 @@ export interface BookingInput {
   note?: string;
 }
 
-export type Role = "admin" | "reception";
+export type Role = "admin" | "reception" | "practitioner";
 
 export interface StaffUser {
   id: string;
   email: string;
   name: string;
   role: Role;
+  /** Set for role "practitioner": the practitioner this login belongs to. */
+  practitionerId?: string;
+  active?: boolean;
+}
+
+export interface ClinicSettings {
+  name: string;
+  timezoneLabel: string;
+  slotStepMin: number;
+  minLeadMin: number;
+  maxDaysAhead: number;
+  cancelCutoffMin: number;
+  currency: string;
+  invoicePrefix: string;
+  /** Hours before an appointment when a reminder is due. */
+  reminderLeadHours: number;
+}
+
+export interface Patient {
+  id: string;
+  fullName: string;
+  phone: string;
+  email: string;
+  birthDate: string;
+  /** Patient agreed to receive reminders. Without consent no reminder is queued. */
+  consentReminders: boolean;
+  createdAt: string;
+}
+
+export interface ClinicalNote {
+  id: string;
+  patientId: string;
+  practitionerId: string;
+  authorId: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface InvoiceLine {
+  description: string;
+  amountCents: number;
+}
+
+export type InvoiceStatus = "issued" | "paid" | "void";
+
+export interface Invoice {
+  id: string;
+  number: string;
+  appointmentId: string;
+  patientId: string;
+  lines: InvoiceLine[];
+  totalCents: number;
+  status: InvoiceStatus;
+  issuedAt: string;
+  paidAt: string | null;
+  paymentMethod: string | null;
+}
+
+export type ReminderStatus = "queued" | "not_sent_no_provider" | "sent" | "cancelled";
+
+export interface Reminder {
+  id: string;
+  appointmentId: string;
+  channel: "sms" | "email";
+  to: string;
+  dueAt: string;
+  body: string;
+  status: ReminderStatus;
+  updatedAt: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  at: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  entity: string;
+  entityId: string;
+  detail: string;
 }
 
 /** Error with a stable machine-readable code, shown to users via a message table. */

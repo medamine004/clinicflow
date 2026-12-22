@@ -3,16 +3,23 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
-import { BookingService } from "../src/data/service.ts";
+import { ClinicService } from "../src/data/clinicService.ts";
+import type { Notifier } from "../src/data/clinicService.ts";
+import { matchOp, runOp } from "../src/data/operations.ts";
+import type { OpInput } from "../src/data/operations.ts";
+import { authorize, scopedPractitioner } from "../src/domain/permissions.ts";
+import { dayStats } from "../src/domain/scheduling.ts";
 import { isValidDate, nowFromDate } from "../src/domain/time.ts";
 import { DomainError } from "../src/domain/types.ts";
 import type { BookingInput, Clinic, Now, StaffUser } from "../src/domain/types.ts";
-import { LoginLimiter, newSessionToken, sha256, verifyPassword } from "./auth.ts";
+import { hashPassword, LoginLimiter, newSessionToken, sha256, verifyPassword } from "./auth.ts";
 import type { SqliteDb } from "./db.ts";
 
 export interface AppOptions {
   db: SqliteDb;
+  /** Copied into the database on first start only; afterwards the clinic is edited in Settings. */
   clinic: Clinic;
+  notifier?: Notifier;
   now?: () => Date;
   /** Origins allowed to call the API from a browser (CORS). */
   allowedOrigins?: string[];
@@ -30,6 +37,9 @@ class HttpError extends Error {
 }
 
 const MAX_BODY = 16 * 1024;
+const CREATES = new Set(["book", "createPatient", "addNote", "createInvoice", "createStaff", "generateReminders"]);
+/** Verified against when the e-mail is unknown, so a failed login takes the same time either way. */
+const DUMMY_HASH = hashPassword("timing-equaliser-not-a-real-password");
 
 const STATUS_FOR: Record<string, number> = {
   slot_unavailable: 409,
@@ -38,6 +48,20 @@ const STATUS_FOR: Record<string, number> = {
   invalid_transition: 409,
   not_started: 409,
   booking_not_found: 404,
+  patient_not_found: 404,
+  invoice_not_found: 404,
+  staff_not_found: 404,
+  already_invoiced: 409,
+  not_billable: 409,
+  patient_exists: 409,
+  email_taken: 409,
+  last_admin: 409,
+  self_lockout: 409,
+  not_reschedulable: 409,
+  unauthorized: 401,
+  forbidden: 403,
+  invalid_credentials: 400,
+  no_provider: 501,
   appointment_not_found: 404,
   service_not_found: 404,
   practitioner_not_found: 404,
@@ -97,14 +121,20 @@ export function createApp(opts: AppOptions): Server {
   const now = (): Now => nowFromDate(clock());
   const ttl = opts.sessionTtlMs ?? 8 * 3600_000;
   const limiter = new LoginLimiter();
-  const service = new BookingService({
-    clinic: opts.clinic,
+  // Public bookings: at most 20 per address per 10 minutes, against spam.
+  const bookingLimiter = new LoginLimiter(20, 10 * 60_000);
+  ClinicService.seed(opts.db, opts.clinic);
+  const svc = new ClinicService({
     store: opts.db,
     now,
     newId: () => randomUUID(),
     newCode: () => randomBytes(9).toString("base64url"),
     timestamp: () => clock().toISOString(),
+    hashPassword,
+    verifyPassword,
+    ...(opts.notifier ? { notifier: opts.notifier } : {}),
   });
+  const service = svc.booking;
 
   function staffFrom(req: IncomingMessage): StaffUser {
     const m = /^Bearer ([A-Za-z0-9_-]{20,100})$/.exec(req.headers.authorization ?? "");
@@ -122,8 +152,12 @@ export function createApp(opts: AppOptions): Server {
     if (method === "GET" && path === "/api/health") return send(res, 200, { ok: true });
 
     if (method === "GET" && path === "/api/clinic") {
-      const { name, timezoneLabel, slotStepMin, maxDaysAhead, cancelCutoffMin, services, practitioners } = opts.clinic;
-      return send(res, 200, { name, timezoneLabel, slotStepMin, maxDaysAhead, cancelCutoffMin, services, practitioners });
+      const { name, timezoneLabel, slotStepMin, maxDaysAhead, cancelCutoffMin, services, practitioners } = svc.clinic();
+      return send(res, 200, {
+        name, timezoneLabel, slotStepMin, maxDaysAhead, cancelCutoffMin,
+        services: services.filter((s) => s.active !== false),
+        practitioners: practitioners.filter((p) => p.active !== false).map(({ id, name, title, hours }) => ({ id, name, title, hours })),
+      });
     }
 
     if (method === "GET" && path === "/api/slots") {
@@ -136,6 +170,9 @@ export function createApp(opts: AppOptions): Server {
     }
 
     if (method === "POST" && path === "/api/appointments") {
+      if (!bookingLimiter.allow(req.socket.remoteAddress ?? "?", clock().getTime())) {
+        throw new HttpError(429, "too_many_requests", "Too many bookings from this address. Try again later.");
+      }
       const b = obj(await readJson(req));
       const input: BookingInput = {
         serviceId: str(b, "serviceId", 64),
@@ -167,12 +204,15 @@ export function createApp(opts: AppOptions): Server {
       const key = `${req.socket.remoteAddress}|${email}`;
       if (!limiter.allow(key, clock().getTime())) throw new HttpError(429, "too_many_attempts", "Too many sign-in attempts. Try again in 15 minutes.");
       const user = opts.db.findStaffByEmail(email);
-      if (!user || !verifyPassword(password, user.passwordHash)) throw new HttpError(401, "invalid_credentials", "E-mail or password is incorrect.");
+      const ok = verifyPassword(password, user?.passwordHash ?? DUMMY_HASH);
+      if (!user || !ok || user.active === false) throw new HttpError(401, "invalid_credentials", "E-mail or password is incorrect.");
       limiter.reset(key);
       const { token, tokenHash } = newSessionToken();
       opts.db.purgeExpiredSessions(clock().getTime());
       opts.db.createSession(tokenHash, user.id, clock().getTime() + ttl);
-      return send(res, 200, { token, user: { id: user.id, email: user.email, name: user.name, role: user.role } });
+      const { passwordHash: _h, ...publicUser } = user;
+      void _h;
+      return send(res, 200, { token, user: publicUser });
     }
 
     if (method === "POST" && path === "/api/auth/logout") {
@@ -183,19 +223,35 @@ export function createApp(opts: AppOptions): Server {
 
     if (method === "GET" && path === "/api/staff/me") return send(res, 200, { user: staffFrom(req) });
 
+    // v1 staff endpoints, kept for compatibility. They now apply roles like v2.
     if (method === "GET" && path === "/api/staff/agenda") {
-      staffFrom(req);
+      const actor = authorize(staffFrom(req), "agenda.read");
       const date = url.searchParams.get("date") ?? "";
       if (!isValidDate(date)) throw new DomainError("invalid_date", "date must be YYYY-MM-DD.", "date");
-      return send(res, 200, service.agenda(date));
+      const own = scopedPractitioner(actor);
+      if (!own) return send(res, 200, service.agenda(date));
+      const mine = service.agenda(date).appointments.filter((a) => a.practitionerId === own);
+      return send(res, 200, { appointments: mine, stats: dayStats(svc.clinic(), opts.db.listByDate(date).filter((a) => a.practitionerId === own), date) });
     }
 
     if ((m = /^\/api\/staff\/appointments\/([\w-]{1,64})\/status$/.exec(path)) && method === "POST") {
-      staffFrom(req);
+      const actor = staffFrom(req);
       const status = str(obj(await readJson(req)), "status", 20);
-      if (status === "cancelled") return send(res, 200, { appointment: service.cancelByStaff(m[1]!) });
-      if (status === "completed" || status === "no_show") return send(res, 200, { appointment: service.setOutcome(m[1]!, status) });
-      throw new DomainError("invalid_field", "status must be cancelled, completed or no_show.", "status");
+      if (status !== "cancelled" && status !== "completed" && status !== "no_show") {
+        throw new DomainError("invalid_field", "status must be cancelled, completed or no_show.", "status");
+      }
+      return send(res, 200, { appointment: svc.setStatus(actor, m[1]!, status) });
+    }
+
+    // v2: every staff operation from the shared table (src/data/operations.ts).
+    const op = matchOp(method, path);
+    if (op) {
+      const actor = staffFrom(req);
+      const input: Record<string, unknown> = { ...Object.fromEntries(url.searchParams), ...op.params };
+      if (method !== "GET") Object.assign(input, method === "POST" && req.headers["content-length"] === "0" ? {} : obj(await readJson(req)), op.params);
+      const result = await runOp(op.name, { svc, actor }, input as OpInput<typeof op.name>);
+      if (op.name === "updateStaff" && (result as StaffUser).active === false) opts.db.deleteSessionsOf((result as StaffUser).id);
+      return send(res, CREATES.has(op.name) ? 201 : 200, result);
     }
 
     throw new HttpError(404, "not_found", "No such endpoint.");
@@ -207,7 +263,7 @@ export function createApp(opts: AppOptions): Server {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
     }
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();

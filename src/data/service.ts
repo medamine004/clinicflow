@@ -16,12 +16,15 @@ export interface AppointmentStore {
 }
 
 export interface ServiceDeps {
-  clinic: Clinic;
+  /** A fixed clinic, or a getter when the configuration can change (v2 settings). */
+  clinic: Clinic | (() => Clinic);
   store: AppointmentStore;
   now: () => Now;
   newId: () => string;
   newCode: () => string;
   timestamp: () => string;
+  /** v2: returns the patient record id for a new booking (finds or creates it). Runs inside the booking transaction. */
+  linkPatient?: (p: { patientName: string; patientPhone: string; patientEmail: string }) => string;
 }
 
 /** What a patient sees after booking. The cancel code is returned once and never listed again. */
@@ -54,17 +57,19 @@ export class BookingService {
   }
 
   get clinic(): Clinic {
-    return this.deps.clinic;
+    const c = this.deps.clinic;
+    return typeof c === "function" ? c() : c;
   }
 
   slots(serviceId: string, date: ISODate, practitionerId?: string): Slot[] {
     const appts = this.deps.store.listByDate(date);
-    return availableSlots(this.deps.clinic, appts, serviceId, date, this.deps.now(), practitionerId);
+    return availableSlots(this.clinic, appts, serviceId, date, this.deps.now(), practitionerId);
   }
 
   book(input: BookingInput): BookingReceipt {
-    const { store, clinic } = this.deps;
+    const { store } = this.deps;
     return store.transaction(() => {
+      const clinic = this.clinic;
       // Re-read inside the transaction: the slot list the patient saw may be stale.
       const existing = store.listByDate(input.date);
       const fields = prepareBooking(clinic, existing, input, this.deps.now());
@@ -75,6 +80,7 @@ export class BookingService {
         createdAt: this.deps.timestamp(),
         cancelCode: this.deps.newCode(),
       };
+      if (this.deps.linkPatient) appointment.patientId = this.deps.linkPatient(fields);
       store.insert(appointment);
       return { appointment: toPublic(appointment), cancelCode: appointment.cancelCode };
     });
@@ -93,7 +99,7 @@ export class BookingService {
     return store.transaction(() => {
       this.findForPatient(id, code);
       const a = store.get(id)!;
-      assertCanCancel(this.deps.clinic, a, "patient", this.deps.now());
+      assertCanCancel(this.clinic, a, "patient", this.deps.now());
       store.setStatus(id, "cancelled");
       return toPublic({ ...a, status: "cancelled" });
     });
@@ -103,7 +109,7 @@ export class BookingService {
     const { store } = this.deps;
     return store.transaction(() => {
       const a = this.mustGet(id);
-      assertCanCancel(this.deps.clinic, a, "staff", this.deps.now());
+      assertCanCancel(this.clinic, a, "staff", this.deps.now());
       store.setStatus(id, "cancelled");
       return toPublic({ ...a, status: "cancelled" });
     });
@@ -121,7 +127,7 @@ export class BookingService {
 
   agenda(date: ISODate): { appointments: PublicAppointment[]; stats: DayStats } {
     const list = this.deps.store.listByDate(date).sort((a, b) => a.startMin - b.startMin || a.practitionerId.localeCompare(b.practitionerId));
-    return { appointments: list.map(toPublic), stats: dayStats(this.deps.clinic, list, date) };
+    return { appointments: list.map(toPublic), stats: dayStats(this.clinic, list, date) };
   }
 
   private mustGet(id: string): Appointment {

@@ -43,6 +43,7 @@ export function availableSlots(
   practitionerId?: string,
 ): Slot[] {
   const service = findService(clinic, serviceId);
+  if (service.active === false) return [];
   if (dateWindowError(clinic, date, now)) return [];
   const weekday = weekdayOf(date);
   const earliest = absoluteMinute(now.date, now.minute) + clinic.minLeadMin;
@@ -52,6 +53,7 @@ export function availableSlots(
   for (const pid of ids) {
     if (!service.practitionerIds.includes(pid)) continue;
     const prac = findPractitioner(clinic, pid);
+    if (prac.active === false) continue;
     const busy = blocking(appointments, pid, date);
     for (const block of prac.hours.filter((h) => h.weekday === weekday)) {
       for (let start = block.startMin; start + service.durationMin <= block.endMin; start += clinic.slotStepMin) {
@@ -65,9 +67,9 @@ export function availableSlots(
   return slots.sort((a, b) => a.startMin - b.startMin || a.practitionerId.localeCompare(b.practitionerId));
 }
 
-const NAME_RE = /^[\p{L}][\p{L}\p{M}' .-]{1,79}$/u;
-const PHONE_RE = /^\+?[0-9][0-9 ]{6,18}[0-9]$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+export const NAME_RE = /^[\p{L}][\p{L}\p{M}' .-]{1,79}$/u;
+export const PHONE_RE = /^\+?[0-9][0-9 ]{6,18}[0-9]$/;
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export interface NormalizedPatient {
   patientName: string;

@@ -27,3 +27,31 @@ export function money(cents: number): string {
 }
 
 export { formatTime };
+
+/** Invoice amounts: two decimals and the clinic currency, e.g. "50.00 TND". */
+export function amount(cents: number, currency = "TND"): string {
+  return `${(cents / 100).toLocaleString("en", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
+}
+
+export function shortDate(date: ISODate): string {
+  const { day, month } = dayLabel(date);
+  return `${day} ${month}`;
+}
+
+export function stamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${d.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getFullYear()}, ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function age(birthDate: string, today: ISODate): string {
+  if (!birthDate) return "";
+  const [y, m, d] = birthDate.split("-").map(Number) as [number, number, number];
+  const [ty, tm, td] = today.split("-").map(Number) as [number, number, number];
+  return String(ty - y - (tm < m || (tm === m && td < d) ? 1 : 0));
+}
+
+export const STATUS_LABEL: Record<string, string> = {
+  booked: "Booked", completed: "Completed", no_show: "No-show", cancelled: "Cancelled",
+  issued: "Unpaid", paid: "Paid", void: "Void", queued: "Queued", sent: "Sent", not_sent_no_provider: "Not sent: no provider",
+};
