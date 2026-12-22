@@ -1,5 +1,7 @@
 # ClinicFlow
 
+[![CI](https://github.com/medamine004/clinicflow/actions/workflows/ci.yml/badge.svg)](https://github.com/medamine004/clinicflow/actions/workflows/ci.yml) · [Architecture diagram](docs/ARCHITECTURE.md)
+
 Clinic management for a small practice: online booking, the staff schedule, patient records with private clinical notes, billing, reminders, reports and an audit log, with separate roles for administrators, reception and practitioners.
 
 **Live demo:** https://medamine004.github.io/clinicflow/  
